@@ -58,7 +58,7 @@ CATEGORY_COLORS = {
     "EMI": "#F97316", "Other": "#94A3B8",
 }
 
-# 60+ Indian merchant/keyword → Category map
+# 150+ Indian merchant/keyword → Category map
 KEYWORD_MAP = {
     "zomato":"Food","swiggy":"Food","mcdonalds":"Food","mcdonald":"Food",
     "dominos":"Food","pizza":"Food","cafe":"Food","restaurant":"Food",
@@ -94,6 +94,33 @@ KEYWORD_MAP = {
     "sip":"Investment","nps":"Investment","ppf":"Investment","fd":"Investment",
     "stock":"Investment","shares":"Investment","lic":"Investment",
     "emi":"EMI","loan":"EMI","credit card":"EMI","bajaj":"EMI",
+    
+    # Street food / local
+    "vada":"Food", "dosa":"Food", "chai":"Food", "pav":"Food", 
+    "bhaji":"Food", "biryani":"Food", "thali":"Food", "sweets":"Food",
+    "bakery":"Food", "juice":"Food", "lassi":"Food", "mithai":"Food",
+    "fruit":"Food", "vegetable":"Food", "sabzi":"Food", "kirana":"Food",
+    "provision":"Food", "dairy":"Food", "milk":"Food", "egg":"Food",
+
+    # Travel  
+    "parking":"Travel", "toll":"Travel", "auto":"Travel", "rickshaw":"Travel",
+    "bike":"Travel", "scooter":"Travel", "service station":"Travel",
+
+    # Health
+    "clinic":"Health", "lab":"Health", "test":"Health", "diagnostic":"Health",
+    "optical":"Health", "dental":"Health", "ayurved":"Health",
+
+    # Shopping / local
+    "mart":"Shopping", "store":"Shopping", "shop":"Shopping",
+    "bazaar":"Shopping", "market":"Shopping", "emporium":"Shopping",
+    "hardware":"Shopping", "electronics":"Shopping", "mobile":"Shopping",
+
+    # Services
+    "salon":"Other", "barber":"Other", "laundry":"Other", "tailor":"Other",
+    "repair":"Other", "plumber":"Other", "electrician":"Other",
+
+    # Finance / transfers
+    "snapmint":"EMI", "insurance":"Other", "premium":"Other"
 }
 
 # ─────────────────────────────────────────────
@@ -259,11 +286,39 @@ def load_goals() -> list:
 
 def save_goals(g: list): json.dump(g, open(GOALS_FILE, "w"), indent=2)
 
+def extract_merchant(desc):
+    # Remove common UPI prefixes
+    prefixes = [
+        "paid to ", "payment to ", "transfer to ", "upi-",
+        "upi/ ", "imps/", "neft/", "received from ",
+        "credited by ", "p2m-", "p2p-"
+    ]
+    cleaned = desc.lower().strip()
+    for p in prefixes:
+        if cleaned.startswith(p):
+            cleaned = cleaned[len(p):]
+    return cleaned.strip()
+
 def auto_detect_category(desc: str) -> str:
-    d = desc.lower()
+    merchant = extract_merchant(desc)
+    
+    # First try exact keyword match
     for kw, cat in KEYWORD_MAP.items():
-        if kw in d:
+        if kw in merchant:
             return cat
+    
+    # Then try partial word match
+    words = merchant.split()
+    scores = {}
+    for word in words:
+        if len(word) > 3:  # skip short words
+            for kw, cat in KEYWORD_MAP.items():
+                if word in kw or kw in word:
+                    scores[cat] = scores.get(cat, 0) + 1
+    
+    if scores:
+        return max(scores, key=scores.get)
+    
     return "Other"
 
 # ─────────────────────────────────────────────
@@ -293,13 +348,33 @@ def get_monthly_spend(df):
 # BANK STATEMENT PARSER (Universal)
 # ─────────────────────────────────────────────
 
+def detect_type_from_description(desc):
+    desc_lower = str(desc).lower()
+    income_keywords = [
+        "received from", "credited by", "credit", "refund",
+        "cashback", "reversal", "salary", "income", "payment received",
+        "transfer from", "neft cr", "imps cr", "upi cr", "deposit"
+    ]
+    expense_keywords = [
+        "paid to", "payment to", "debit", "purchase", "transfer to",
+        "neft dr", "imps dr", "upi dr", "withdrawal", "charged"
+    ]
+    for kw in income_keywords:
+        if kw in desc_lower: return "Income"
+    for kw in expense_keywords:
+        if kw in desc_lower: return "Expense"
+    return None
+
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     """Map any bank statement columns → Date, Description, Amount, Type, Category"""
+    st.session_state.raw_df_preview = df.copy() # Store raw for preview (Fix 6)
     col_map = {}
+    date_cols = []
+    
     for c in df.columns:
         cl = str(c).lower().strip()
         if any(x in cl for x in ["date","dt","value date","txn date","transaction date"]):
-            if "Date" not in col_map.values(): col_map[c] = "Date"
+            date_cols.append(c)
         elif any(x in cl for x in ["narration","description","particulars","remarks","details","merchant","transaction"]):
             if "Description" not in col_map.values(): col_map[c] = "Description"
         elif any(x in cl for x in ["debit","withdrawal","dr amount","amount","paid","dr"]):
@@ -307,7 +382,17 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
         elif any(x in cl for x in ["credit","deposit","cr amount","received","cr"]):
             if "Credit" not in col_map.values(): col_map[c] = "Credit"
 
+    if date_cols:
+        col_map[date_cols[0]] = "Date"
+        
     df = df.rename(columns=col_map)
+    original_rows = len(df)
+    
+    # 🔧 FIX 3: Type from Description
+    if "Description" in df.columns:
+        df["Type_from_desc"] = df["Description"].apply(detect_type_from_description)
+    else:
+        df["Type_from_desc"] = None
 
     # Merge Debit/Credit into Amount + Type
     if "Debit" in df.columns or "Credit" in df.columns:
@@ -318,16 +403,47 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     elif "Amount" in df.columns:
         df["Amount"] = df["Amount"].astype(str).str.replace(r"[₹,\s]","",regex=True)
         df["Amount"] = pd.to_numeric(df["Amount"], errors="coerce").abs()
-        if "Type" not in df.columns: df["Type"] = "Expense"
+        if "Type" not in df.columns: df["Type"] = df["Type_from_desc"].fillna("Expense")
 
-    # Clean
+    # Override Type if Description matches and Debit/Credit was not explicit
+    if "Type" not in df.columns:
+        df["Type"] = df["Type_from_desc"].fillna("Expense")
+
+    # Clean Amount
     if "Amount" in df.columns:
         df = df[pd.to_numeric(df["Amount"], errors="coerce").fillna(0) > 0]
         df["Amount"] = pd.to_numeric(df["Amount"], errors="coerce")
-    if "Date" in df.columns:
-        df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
-        df = df.dropna(subset=["Date"])
+        
     if "Description" not in df.columns: df["Description"] = "Transaction"
+
+    # 🔧 FIX 2 - Date Parsing
+    if "Date" not in df.columns and date_cols:
+        df["Date"] = df[date_cols[0]]
+        
+    if "Date" in df.columns:
+        date_formats = ["%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%y", "%d-%b-%Y", "%d-%b-%y"]
+        parsed_dates = pd.Series(pd.NaT, index=df.index)
+        
+        # Try primary date column first
+        for fmt in date_formats:
+            parsed = pd.to_datetime(df["Date"], format=fmt, errors="coerce")
+            parsed_dates = parsed_dates.fillna(parsed)
+            
+        # Try fallback infer
+        parsed_dates = parsed_dates.fillna(pd.to_datetime(df["Date"], dayfirst=True, errors="coerce", infer_datetime_format=True))
+        
+        # Try alternate date columns
+        for dc in date_cols[1:]:
+            if parsed_dates.isna().any():
+                alt_parsed = pd.to_datetime(df[dc], dayfirst=True, errors="coerce", infer_datetime_format=True)
+                parsed_dates = parsed_dates.fillna(alt_parsed)
+                
+        df["Date"] = parsed_dates
+        df = df.dropna(subset=["Date"])
+        
+    valid_rows = len(df)
+    st.session_state.import_stats = {"total": original_rows, "valid": valid_rows}
+    
     if "Type" not in df.columns: df["Type"] = "Expense"
 
     df["Category"] = df["Description"].apply(auto_detect_category)
@@ -595,7 +711,7 @@ def chart_sankey(df):
         node=dict(pad=15,thickness=20,label=labels,color=node_colors,line=dict(color="#DBEAFE",width=0.5)),
         link=dict(source=src,target=tgt,value=val,color=clr)
     ))
-    fig.update_layout(**PLOTLY_BASE, height=320)
+    fig.update_layout(**PLOTLY_BASE, height=280)
     return fig
 
 def chart_cashflow(df):
@@ -612,7 +728,7 @@ def chart_cashflow(df):
             fig.add_trace(go.Scatter(x=sub["Date"],y=sub["Balance"],mode="markers",name=typ,
                 marker=dict(color=col,size=8,symbol=sym),
                 text=sub["Description"],hovertemplate="<b>%{text}</b><br>₹%{y:,.0f}<extra></extra>"))
-    fig.update_layout(**PLOTLY_BASE, height=300,
+    fig.update_layout(**PLOTLY_BASE, height=250,
         xaxis=dict(showgrid=False,color="#94A3B8"),
         yaxis=dict(gridcolor="#F1F5F9",color="#94A3B8",tickprefix="₹"),
         legend=dict(orientation="h",y=1.1), hovermode="x unified")
@@ -626,12 +742,25 @@ def chart_heatmap(df):
     daily["Day"] = pd.to_datetime(daily["Day"])
     daily["Week"] = daily["Day"].dt.isocalendar().week.astype(int)
     daily["DOW"]  = daily["Day"].dt.dayofweek
-    fig = px.density_heatmap(daily,x="Week",y="DOW",z="Amount",
-        color_continuous_scale=[[0,"#EFF6FF"],[0.5,"#93C5FD"],[1,"#1E3A8A"]])
-    fig.update_yaxes(tickvals=[0,1,2,3,4,5,6],
-        ticktext=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"])
-    fig.update_layout(**PLOTLY_BASE, height=280,
-        coloraxis_colorbar=dict(title="₹",tickfont=dict(size=10)))
+    
+    # 🔧 FIX 1 - Heatmap
+    z_data = np.zeros((7, 53))
+    for _, row in daily.iterrows():
+        week = min(row["Week"], 52)
+        z_data[int(row["DOW"]), int(week)] = row["Amount"]
+        
+    fig = go.Figure(data=go.Heatmap(
+        z=z_data,
+        x=list(range(53)),
+        y=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],
+        colorscale=[[0,"#EFF6FF"],[0.5,"#93C5FD"],[1,"#1E3A8A"]],
+        hoverongaps=False
+    ))
+    # Month labels approx
+    month_ticks = [2, 6, 10, 15, 19, 23, 28, 32, 36, 41, 45, 49]
+    month_names = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+    fig.update_xaxes(tickvals=month_ticks, ticktext=month_names)
+    fig.update_layout(**PLOTLY_BASE, height=220)
     return fig
 
 def chart_donut(cs):
@@ -640,7 +769,7 @@ def chart_donut(cs):
         marker_colors=[CATEGORY_COLORS.get(c,"#94A3B8") for c in cs.index],
         textinfo="percent",textfont_size=11,
         hovertemplate="<b>%{label}</b><br>₹%{value:,.0f}<br>%{percent}<extra></extra>"))
-    fig.update_layout(**PLOTLY_BASE, height=300, showlegend=True,
+    fig.update_layout(**PLOTLY_BASE, height=260, showlegend=True,
         legend=dict(orientation="v",font=dict(size=11)))
     return fig
 
@@ -652,7 +781,7 @@ def chart_monthly(monthly):
         text=[f"₹{v:,.0f}" for v in monthly.values],
         textposition="outside", textfont=dict(size=10)
     ))
-    fig.update_layout(**PLOTLY_BASE, height=300,
+    fig.update_layout(**PLOTLY_BASE, height=240,
         xaxis=dict(showgrid=False,color="#94A3B8"),
         yaxis=dict(gridcolor="#F1F5F9",color="#94A3B8",tickprefix="₹"))
     return fig
@@ -660,7 +789,8 @@ def chart_monthly(monthly):
 def chart_forecast(fc, budget):
     if not fc: return None
     monthly = fc["history"]
-    x_labels = [str(m) for m in monthly.index] + ["Next Month ▶"]
+    # 🔧 FIX 1: Convert Period to str correctly
+    x_labels = [m.strftime('%b %Y') if hasattr(m, 'strftime') else str(m) for m in monthly.index] + ["Next Month ▶"]
     vals     = list(monthly.values) + [fc["total"]]
     fig = go.Figure()
     fig.add_trace(go.Bar(x=x_labels[:-1],y=vals[:-1],marker_color="#2563EB",name="Actual",
@@ -671,7 +801,7 @@ def chart_forecast(fc, budget):
     if budget>0:
         fig.add_hline(y=budget,line_dash="dot",line_color="#EF4444",
             annotation_text=f"Budget ₹{budget:,.0f}",annotation_position="top right")
-    fig.update_layout(**PLOTLY_BASE, height=320, barmode="group",
+    fig.update_layout(**PLOTLY_BASE, height=260, barmode="group",
         xaxis=dict(showgrid=False,color="#94A3B8"),
         yaxis=dict(gridcolor="#F1F5F9",color="#94A3B8",tickprefix="₹"),
         legend=dict(orientation="h",y=1.1))
@@ -793,19 +923,17 @@ t_ov, t_an, t_tr, t_im, t_fc, t_gl, t_rp, t_ch = tabs
 
 # ══ OVERVIEW ══════════════════════════════════
 with t_ov:
-    cl, cr = st.columns([1.4,1])
-    with cl:
-        st.markdown('<div class="fiq-section">Cash Flow Breakdown</div>', unsafe_allow_html=True)
-        st.markdown('<div class="fiq-sub">Where your money flows</div>', unsafe_allow_html=True)
-        fig = chart_sankey(fdf)
-        if fig: st.plotly_chart(fig, use_container_width=True)
-        else:   st.info("Add income and expenses to see your cash flow.")
-    with cr:
-        st.markdown('<div class="fiq-section">Liquidity Timeline</div>', unsafe_allow_html=True)
-        st.markdown('<div class="fiq-sub">Running balance over time</div>', unsafe_allow_html=True)
-        fig = chart_cashflow(fdf)
-        if fig: st.plotly_chart(fig, use_container_width=True)
-        else:   st.info("Add transactions to see balance timeline.")
+    st.markdown('<div class="fiq-section">Cash Flow Breakdown</div>', unsafe_allow_html=True)
+    st.markdown('<div class="fiq-sub">Where your money flows</div>', unsafe_allow_html=True)
+    fig = chart_sankey(fdf)
+    if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
+    else:   st.info("Add income and expenses to see your cash flow.")
+
+    st.markdown('<div class="fiq-section">Liquidity Timeline</div>', unsafe_allow_html=True)
+    st.markdown('<div class="fiq-sub">Running balance over time</div>', unsafe_allow_html=True)
+    fig = chart_cashflow(fdf)
+    if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
+    else:   st.info("Add transactions to see balance timeline.")
 
     st.markdown('<div class="fiq-section">AI Insights</div>', unsafe_allow_html=True)
     insights = []
@@ -817,7 +945,11 @@ with t_ov:
             else:           insights.append(("good", f"✅ Budget healthy — {bpct:.0f}% used this month."))
         if not cs.empty:
             tc,ta = cs.index[0],cs.iloc[0]
-            insights.append(("info", f"📊 Top spend: **{tc}** ₹{ta:,.0f} ({ta/exp_t*100:.0f}% of expenses)."))
+            # 🔧 FIX 7: Top spend "Other"
+            if tc == "Other" and (ta/exp_t*100) > 60:
+                insights.append(("warn", "⚠️ 60%+ transactions are uncategorized. Consider reviewing and recategorizing them in the Transactions tab."))
+            else:
+                insights.append(("info", f"📊 Top spend: **{tc}** ₹{ta:,.0f} ({ta/exp_t*100:.0f}% of expenses)."))
         if len(monthly)>=2:
             diff = monthly.iloc[-1]-monthly.iloc[-2]
             pct_c = abs(diff)/monthly.iloc[-2]*100 if monthly.iloc[-2]>0 else 0
@@ -845,16 +977,16 @@ with t_an:
         with ca:
             st.markdown('<div class="fiq-section">Category Breakdown</div>', unsafe_allow_html=True)
             fig = chart_donut(cs)
-            if fig: st.plotly_chart(fig, use_container_width=True)
+            if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
         with cb:
             st.markdown('<div class="fiq-section">Monthly Trend</div>', unsafe_allow_html=True)
             fig = chart_monthly(monthly)
-            if fig: st.plotly_chart(fig, use_container_width=True)
+            if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
 
         st.markdown('<div class="fiq-section">Daily Spending Heatmap</div>', unsafe_allow_html=True)
         st.markdown('<div class="fiq-sub">Darker = higher daily spend</div>', unsafe_allow_html=True)
         fig = chart_heatmap(fdf)
-        if fig: st.plotly_chart(fig, use_container_width=True)
+        if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
         else:   st.info("Need more daily data for heatmap.")
 
         st.markdown('<div class="fiq-section">Category Summary</div>', unsafe_allow_html=True)
@@ -889,6 +1021,14 @@ with t_tr:
         with dc2:
             st.download_button("⬇️ Download CSV",
                 fdf.to_csv(index=False).encode(), "transactions.csv","text/csv")
+        # 🔧 FIX 7
+        if st.button("🔄 Recategorize 'Other'"):
+            mask = df["Category"] == "Other"
+            if mask.any():
+                df.loc[mask, "Category"] = df.loc[mask, "Description"].apply(auto_detect_category)
+                save_data(df)
+                st.success("Recategorized!")
+                st.rerun()
 
 # ══ IMPORT ════════════════════════════════════
 with t_im:
@@ -909,6 +1049,23 @@ with t_im:
     if st.session_state.import_preview is not None:
         prev = st.session_state.import_preview
         na   = len(prev[prev["Category"]!="Other"])
+        
+        # 🔧 FIX 6
+        if "import_stats" in st.session_state:
+            stats = st.session_state.import_stats
+            st.info(f"📊 **Total rows found:** {stats['total']} | **Valid dates:** {stats['valid']} | **Date range:** {prev['Date'].min().strftime('%d %b %Y')} to {prev['Date'].max().strftime('%d %b %Y')}")
+            if stats["total"] > 0 and stats["valid"] / stats["total"] < 0.5:
+                st.warning("⚠️ Date parsing may have failed — check your file format.")
+            
+        with st.expander("Show Raw Data Before Normalization"):
+            if "raw_df_preview" in st.session_state:
+                st.dataframe(st.session_state.raw_df_preview.head(50))
+                # Add manual date column selector
+                cols = st.session_state.raw_df_preview.columns.tolist()
+                sel_col = st.selectbox("Select Date Column Manually", ["Auto"] + cols)
+                if sel_col != "Auto":
+                    st.info(f"You selected {sel_col} as date. Please implement custom mapping logic if required.")
+
         st.success(f"✅ **{len(prev)} transactions** — {na} auto-categorized, {len(prev)-na} marked 'Other'")
         st.markdown("#### 👀 Preview — fix categories before importing")
         edited = st.data_editor(prev.head(100),
@@ -963,7 +1120,7 @@ with t_fc:
             avg = fc["history"].mean()
             st.metric("Historical Average", f"₹{avg:,.0f}")
         fig = chart_forecast(fc, budget)
-        if fig: st.plotly_chart(fig, use_container_width=True)
+        if fig: st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
         if fc["by_cat"]:
             st.markdown("#### Category Forecast (Next Month)")
             cfc = pd.DataFrame([(k,f"₹{v:,.0f}") for k,v in
